@@ -2,7 +2,13 @@
    DerjApp — logique de l'app
    Local-first : tout s'écrit d'abord en local, la synchro suit.
    ============================================================ */
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.4';
+/* Bibliothèque embarquée dans le projet, et non chargée depuis un CDN.
+   Un import distant en tête de module est un point de défaillance unique :
+   si le CDN est lent ou injoignable, le script entier échoue, aucune vue
+   n'est peinte, et l'app affiche un écran noir — y compris hors ligne. */
+import { createClient } from './vendor/supabase-js-2.45.4.js';
+import * as SRS from './srs.js';
+import { LETTERS, GROUPS, forms, POSITIONS, distractors } from './alphabet.js';
 
 const SUPABASE_URL = 'https://ypsnpwcznhcvfljuibnn.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inlwc25wd2N6bmhjdmZsanVpYm5uIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODY2MzU1OTcsImV4cCI6MjEwMjIxMTU5N30.nq_coVUWxAv1ndNGrTbvJpnFkV7IiphEYdIP-ZjGuVQ';
@@ -17,7 +23,7 @@ const SESSION_SIZE = { word: 8, verb: 4, sentence: 4, grammar: 4 };
 const K = { data:'derja.data', prog:'derja.prog', queue:'derja.queue', days:'derja.days',
             mode:'derja.mode', theme:'derja.theme', goal:'derja.goal', seenLessons:'derja.lessons',
             reached:'derja.reached', manual:'derja.manual', script:'derja.script',
-            ses:'derja.ses' };
+            ses:'derja.ses', badge:'derja.badge' };
 const ls = {
   get(k, d){ try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } },
   set(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
@@ -44,6 +50,8 @@ const saveQueue = () => ls.set(K.queue, QUEUE);
 
 /* ---------------- utilitaires ---------------- */
 const $  = id => document.getElementById(id);
+/* Base réelle du site : l'app peut être servie depuis un sous-répertoire. */
+const baseURL = () => location.origin + location.pathname.replace(/[^/]*$/, '');
 const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 const fmtd = d => d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
 const today = () => fmtd(new Date());
@@ -201,64 +209,23 @@ const get  = (type, id) => PROG[pkey(type,id)] || { ok:0, ko:0, score:0, seen:0,
 function rec(type, id, correct){
   const k = pkey(type, id);
   const e = PROG[k] || { ok:0, ko:0, score:0, seen:0, last:0 };
-  e.seen++; e.last = Date.now();
-  if (correct) { e.ok++; e.score = e.score < 0 ? 1 : e.score + 1; }
-  else         { e.ko++; e.score = -1; }
+  SRS.review(e, correct, Date.now());   // stabilité, difficulté et compteurs
   PROG[k] = e;
   DAYS[today()] = (DAYS[today()] || 0) + 1;
   QUEUE[k] = { item_type: type, item_id: id, ...e };
   saveProg(); saveDays(); saveQueue();
-  schedulePush();
+  schedulePush(); updateBadge();
   return e;
 }
 
 /* ============================================================
    PLANIFICATION — répétition espacée
-   On ne priorise pas sur la performance passée mais sur la
-   probabilité d'avoir oublié la carte maintenant. Une carte
-   parfaitement sue redevient prioritaire par le simple passage
-   du temps, ce qui évite de ne plus jamais la revoir.
+   Chaque carte revient quand la probabilité de s'en souvenir tombe
+   à 90 %. Le modèle (FSRS) vit dans srs.js, avec ses sources, et
+   est vérifié par simulation dans tests/scheduling-sim.mjs.
    ============================================================ */
-const SR = {
-  S0: 1,          // stabilité de départ, en jours
-  M: 2.2,         // multiplicateur par bonne réponse consécutive
-  DMAX: 0.6,      // pénalité maximale liée au taux d'échec
-  SMIN: 0.2,
-  SMAX: 180,
-  DUE: 0.35,      // seuil à partir duquel une carte est « à revoir »
-  FLOOR_DAYS: 80, // au-delà, toute carte remonte quoi qu'il arrive
-  FLOOR_PRIO: 0.45,
-  NEW: 0.35,      // priorité d'une carte jamais vue
-  NEW_SHARE: 0.3  // part maximale de cartes neuves dans une séance
-};
-const DAY = 86400000;
-
-// combien de temps la carte tient en mémoire, en jours
-function stability(e){
-  const n = e.ok + e.ko;
-  const fail = n ? e.ko / n : 0;
-  const s = SR.S0 * Math.pow(SR.M, Math.max(0, e.score - 1)) * (1 - SR.DMAX * fail);
-  return Math.max(SR.SMIN, Math.min(SR.SMAX, s));
-}
-const daysSince = e => e.last ? (Date.now() - e.last) / DAY : Infinity;
-
-// courbe d'oubli, calibrée pour tomber à 90 % quand t atteint la stabilité
-function retention(e){
-  const t = daysSince(e);
-  return isFinite(t) ? 1 / (1 + t / (9 * stability(e))) : 0;
-}
-function priority(e){
-  if (!e.seen) return SR.NEW;
-  let p = 1 - retention(e);
-  if (daysSince(e) > SR.FLOOR_DAYS) p = Math.max(p, SR.FLOOR_PRIO);
-  return p;
-}
-// dans combien de jours la carte redevient-elle prioritaire (pour l'affichage)
-function dueInDays(e){
-  if (!e.seen) return 0;
-  const target = Math.min(9 * stability(e) * SR.DUE / (1 - SR.DUE), SR.FLOOR_DAYS);
-  return Math.max(0, Math.round(target - daysSince(e)));
-}
+const NEW_SHARE = 0.3;   // part maximale de cartes neuves quand des révisions attendent
+const dueInDays = e => SRS.dueInDays(e, Date.now());
 
 /* ============================================================
    SAISIE MANUELLE
@@ -457,44 +424,10 @@ function answerField(script){
   return i;
 }
 
-// ±15 % : deux séances ne sont jamais identiques, sans casser l'ordre
-const noise = () => 0.85 + Math.random() * 0.3;
-
-function pick(list, type){
-  if (!list.length) return null;
-  let best = null, bestW = -1;
-  for (const x of list) {
-    // le +0.001 garantit qu'on renvoie toujours une carte, même tout juste révisée
-    const w = (priority(get(type, x.id)) + 0.001) * noise();
-    if (w > bestW) { bestW = w; best = x; }
-  }
-  return best;
-}
-
-// tire n cartes distinctes, les plus urgentes d'abord, en limitant les nouveautés
-function pickMany(list, type, n, maxNew){
-  const scored = list.map(x => {
-    const e = get(type, x.id);
-    return { x, isNew: !e.seen, p: priority(e) * noise() };
-  }).sort((a, b) => b.p - a.p);
-
-  const out = [];
-  let nouvelles = 0;
-  for (const s of scored) {
-    if (out.length >= n) break;
-    if (s.isNew) {
-      if (maxNew != null && nouvelles >= maxNew) continue;
-      nouvelles++;
-    }
-    out.push(s.x);
-  }
-  // s'il reste de la place (peu de cartes disponibles), on complète
-  if (out.length < n) for (const s of scored) {
-    if (out.length >= n) break;
-    if (!out.includes(s.x)) out.push(s.x);
-  }
-  return out;
-}
+/* entraînement libre : la carte qui en a le plus besoin, avec un peu de hasard */
+const pick = (list, type) => SRS.selectOne(list, x => get(type, x.id), Date.now());
+/* n cartes distinctes : échues d'abord, puis neuves, puis les plus proches de l'échéance */
+const pickMany = (list, type, n, maxNew) => SRS.select(list, x => get(type, x.id), n, maxNew, Date.now());
 
 function streak(){
   let n = 0; const d = new Date();
@@ -518,6 +451,7 @@ async function push(){
     user_id: SESSION.user.id,
     item_type: QUEUE[k].item_type, item_id: QUEUE[k].item_id,
     ok: QUEUE[k].ok, ko: QUEUE[k].ko, score: QUEUE[k].score, seen: QUEUE[k].seen,
+    stability: QUEUE[k].s ?? null, difficulty: QUEUE[k].d ?? null,
     last_at: new Date(QUEUE[k].last || Date.now()).toISOString(),
     updated_at: new Date().toISOString()
   })).filter(r => !String(r.item_id).startsWith('seed:') && !String(r.item_id).startsWith('local:'));
@@ -551,6 +485,7 @@ async function pull(){
     const k = pkey(r.item_type, r.item_id);
     const local = PROG[k];
     const remote = { ok:r.ok, ko:r.ko, score:r.score, seen:r.seen, last:r.last_at ? Date.parse(r.last_at) : 0 };
+    if (r.stability != null) { remote.s = r.stability; remote.d = r.difficulty; }
     if (!local || (!QUEUE[k] && remote.seen >= local.seen)) PROG[k] = remote;
   }
   for (const r of ac.data) DAYS[r.day] = Math.max(DAYS[r.day] || 0, r.answers);
@@ -622,6 +557,7 @@ function onEnter(id){
   if (id === 'add')     fillForm();
   if (id === 'account') renderAccount();
   if (id === 'gram')    { fillLessons(); gxnext(); }
+  if (id === 'alpha')   { renderAlphaGrid(); if (!axcur) axnext(); }
   if (id === 'card')    renderCard();
   if (id === 'verb')    renderVerb();
   if (id === 'session') startSession();
@@ -651,6 +587,8 @@ function renderHome(){
   $('tphr').textContent  = `${sn.length} phrases`;
   const gx = grammar().length, lecons = LESSONS.length || 14;
   $('tgram').innerHTML = `${gx} exercices · ${lecons} leçons`;
+  const lk = lettersKnown();
+  $('talpha').textContent = lk ? `${lk} / ${LETTERS.length} lettres reconnues` : 'Lire et écrire les lettres';
   const p = pending().length;
   if (p) $('tvocab').innerHTML = `${mast} / ${w.length} maîtrisés · <span class="pill w">${p} à traduire</span>`;
   const n = unlocked(), d = levelDone(Math.min(n, NIVEAUX));
@@ -660,7 +598,7 @@ function renderHome(){
   $('blevel').style.width = Math.round(Math.min(1, d.rate / UNLOCK) * 100) + '%';
   $('tstats').textContent = st ? `${st} j de série` : 'Tes chiffres';
   $('tcompare').textContent = SESSION ? 'Compare-toi aux autres membres.' : 'Nécessite un compte.';
-  renderVer();
+  renderVer(); updateBadge();
 }
 function renderVer(){ const v = $('vmode'); if (v) v.textContent = SESSION ? 'connecté' : (LOCAL_ONLY ? 'mode local' : 'déconnecté'); }
 
@@ -681,7 +619,7 @@ function renderWho(){
 let SES = null;
 
 function buildSession(){
-  const cap = n => Math.max(1, Math.ceil(n * SR.NEW_SHARE));
+  const cap = n => Math.max(1, Math.ceil(n * NEW_SHARE));
   const q = [
     ...pickMany(TRAIN.words(),     'item', SESSION_SIZE.word,     cap(SESSION_SIZE.word)).map(x => ({ type:'word', x })),
     ...pickMany(TRAIN.verbs(),     'verb', SESSION_SIZE.verb,     cap(SESSION_SIZE.verb)).map(x => ({ type:'verb', x })),
@@ -705,7 +643,7 @@ function saveSes(){
   if (!SES) return;
   ls.set(K.ses, { day: today(), i: SES.i, ok: SES.ok, miss: SES.miss,
                   startStreak: SES.startStreak,
-                  q: SES.q.map(e => ({ t: e.type, id: e.x.id })) });
+                  q: SES.q.map(e => ({ t: e.type, id: e.x.id, ...(e.again ? { a: 1 } : {}) })) });
 }
 /* On ne garde que des identifiants : si le contenu a changé entre-temps,
    on repart proprement sur une séance neuve plutôt que sur une carte fantôme. */
@@ -715,7 +653,7 @@ function loadSes(){
   const q = r.q.map(e => {
     const x = e.t === 'verb' ? DATA.verbs.find(v => v.id === e.id)
                              : DATA.items.find(i => i.id === e.id);
-    return x ? { type: e.t, x } : null;
+    return x ? { type: e.t, x, ...(e.a ? { again: true } : {}) } : null;
   });
   if (q.some(e => !e)) return null;
   return { q, i: r.i, ok: r.ok, miss: r.miss || [], startStreak: r.startStreak || 0 };
@@ -761,7 +699,7 @@ function sesStep(){
   setEye('seseye', type, null);   // masqué tant que la réponse n'est pas dévoilée
   $('sescount').textContent = `Question ${SES.i+1} sur ${SES.q.length}`;
   $('sestype').textContent = { word:'Vocabulaire', verb:'Conjugaison',
-    sentence:'Phrase', grammar:'Grammaire' }[type] || '';
+    sentence:'Phrase', grammar:'Grammaire' }[type] + (SES.q[SES.i].again ? ' · deuxième essai' : '');
   $('sesbarfill').style.width = Math.round(SES.i / SES.q.length * 100) + '%';
   $('sesfb').innerHTML = '';
   setSpeak(null);                     // pas d'audio tant que la réponse est cachée
@@ -1037,10 +975,20 @@ function sesTableau(v){
   };
 }
 
+/* Une carte ratée revient quelques questions plus loin, une seule fois :
+   la réapprendre tant que la réponse est fraîche ancre bien mieux que
+   d'attendre le lendemain (effet de test, Roediger & Karpicke 2006). */
+const RELEARN_GAP = 4;
+function relearn(){
+  const cur = SES.q[SES.i];
+  if (!cur || cur.again) return;
+  SES.q.splice(Math.min(SES.q.length, SES.i + 1 + RELEARN_GAP), 0, { ...cur, again: true });
+}
+
 function sesAnswer(ok, type, id, label, answer, delay){
   rec(type, id, ok);
   if (ok) { SES.ok++; burst('✓'); vibrate(14); }
-  else    { SES.miss.push({ label, answer }); vibrate([12,60,12]); }
+  else    { SES.miss.push({ label, answer }); vibrate([12,60,12]); relearn(); }
   SES.i++; saveSes();
   setTimeout(sesStep, delay ?? (ok ? 400 : 600));
 }
@@ -2135,6 +2083,7 @@ function renderAccount(){
     <tr><td>Synchronisation</td><td class="f">${Object.keys(QUEUE).length ? Object.keys(QUEUE).length + ' en attente' : 'à jour'}</td></tr>`
     : '<tr><td colspan="2" class="tiny">Mode local — aucun compte. Le thème et l\'objectif restent sur cet appareil.</td></tr>';
   applyTheme(THEME); renderGoal(); renderScriptPref(); renderLevelBox(); renderPending();
+  renderReminders();
   $('acver').textContent = $('ver').textContent;
   ['cshare','acpass','acsave'].forEach(id => { const e = $(id); if (e) e.disabled = !SESSION; });
 }
@@ -2177,6 +2126,258 @@ $('aclogout').addEventListener('click', async () => {
   $('gate').classList.add('show'); renderWho();
 });
 
+/* ---------------- QCM : composant partagé ----------------
+   opts : [{ label, cls? }], correct : index de la bonne réponse.
+   Après le choix, tout est verrouillé : la bonne réponse s'allume,
+   la mauvaise (s'il y en a une) aussi, le reste s'efface. */
+function choices(box, opts, correct, onAnswer){
+  box.innerHTML = opts.map((o, i) =>
+    `<button class="act ${o.cls || ''}" data-i="${i}">${esc(o.label)}</button>`).join('');
+  box.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+    const i = +b.dataset.i, ok = i === correct;
+    box.querySelectorAll('button').forEach((x, j) => {
+      x.disabled = true;
+      if (j === correct) x.classList.add('good');
+      else if (j === i) x.classList.add('bad');
+      else x.classList.add('dim');
+    });
+    onAnswer(ok);
+  }));
+}
+
+/* ============================================================
+   ALPHABET
+   Progression gardée sur l'appareil (identifiants « local: »,
+   jamais envoyés) mais planifiée par le même modèle que les cartes.
+   ============================================================ */
+const LKEY = l => 'local:' + l.ch;
+const lget = l => get('letter', LKEY(l));
+const lettersKnown = () => LETTERS.filter(l => lget(l).score >= 3).length;
+let axcur = null, axCount = 0, axRetry = [];
+
+/* Ordre pédagogique : on PRÉSENTE une lettre avant de la tester, puis
+   la difficulté monte avec la maîtrise — forme isolée, puis le sens
+   inverse (son → lettre), puis les formes liées, les plus dures à lire. */
+function axnext(force){
+  /* une lettre ratée revient trois questions plus tard ; sinon la plus
+     urgente, puis les nouvelles dans l'ordre des familles */
+  const retry = !force && axRetry.find(r => r.at <= axCount);
+  if (retry) axRetry = axRetry.filter(r => r !== retry);
+  const l = force || (retry && retry.l) || SRS.select(LETTERS, lget, 1, 1, Date.now())[0];
+  const e = lget(l);
+  $('axfb').innerHTML = ''; $('axnext').style.display = 'none';
+  if (!e.seen && !(axcur && axcur.l === l && axcur.intro)) return axIntro(l);
+  const lie = e.score >= 2 && Math.random() < 0.6;
+  const mode = e.score === 1 || (e.score >= 2 && !lie) ? 's2l' : 'l2s';
+  const pos = lie ? POSITIONS[1 + Math.floor(Math.random() * 3)] : POSITIONS[0];
+  axcur = { l, mode, pos };
+  const pieges = distractors(l, mode === 'l2s' ? 'son' : 'ch');
+  const opts = shuffle([l, ...pieges]);
+  const q = $('axq');
+  if (mode === 'l2s') {
+    $('axlbl').textContent = pos[0] === 'isolee' ? 'Quel son fait cette lettre ?' : `Quelle est cette lettre, écrite ${pos[1]} de mot ?`;
+    q.className = 'aq'; q.textContent = forms(l)[pos[0]];
+    choices($('axchoices'), opts.map(x => ({ label: x.son })), opts.indexOf(l), ok => axDone(ok));
+  } else {
+    $('axlbl').textContent = 'Quelle lettre fait ce son ?';
+    q.className = 'aq txt'; q.textContent = `« ${l.son} »`;
+    choices($('axchoices'), opts.map(x => ({ label: x.ch, cls: 'glyph' })), opts.indexOf(l), ok => axDone(ok));
+  }
+  axScore();
+}
+
+function axIntro(l){
+  axcur = { l, intro: true };
+  $('axlbl').textContent = 'Nouvelle lettre';
+  $('axq').className = 'aq'; $('axq').textContent = l.ch;
+  $('axchoices').innerHTML = '';
+  $('axfb').innerHTML = `<div class="fb ok"><b>${esc(l.nom)}</b> — se lit « ${esc(l.son)} »${l.arz !== l.son ? `, en arabizi ${esc(l.arz)}` : ''}.<br>${esc(l.aide)}</div>${formsHTML(l)}`;
+  $('axnext').textContent = 'Je la retiens →'; $('axnext').style.display = '';
+  $('axnext').onclick = () => axnext(l);
+  axScore();
+}
+
+function axDone(ok){
+  const { l } = axcur;
+  rec('letter', LKEY(l), ok);
+  vibrate(ok ? 14 : [12, 60, 12]);
+  axCount++;
+  if (!ok && !axRetry.some(r => r.l === l)) axRetry.push({ l, at: axCount + 3 });
+  $('axfb').innerHTML = (ok
+    ? `<div class="fb ok">✓ <b>${esc(l.ch)}</b> — ${esc(l.nom)}, « ${esc(l.son)} »</div>`
+    : `<div class="fb no">C'était <b style="font-size:20px">${esc(l.ch)}</b> — ${esc(l.nom)}, « ${esc(l.son)} ». ${esc(l.aide)}</div>`)
+    + (ok ? '' : formsHTML(l));
+  $('axnext').textContent = 'Continuer →'; $('axnext').style.display = '';
+  $('axnext').onclick = () => axnext();
+  axScore(); renderAlphaGrid();
+}
+
+function axScore(){ $('axscore').textContent = `${lettersKnown()} / ${LETTERS.length}`; }
+
+function formsHTML(l){
+  const f = forms(l);
+  return `<div class="aforms">${POSITIONS.map(([k, nom]) =>
+    `<div><b>${f[k]}</b><span>${nom}</span></div>`).join('')}</div>`
+    + (l.lie ? '' : '<div class="tiny">Ne s\'attache pas à la lettre suivante : début = isolée, milieu = fin.</div>');
+}
+
+/* un mot du deck qui contient la lettre, le plus court possible */
+function exampleWord(l){
+  const w = DATA.items.filter(i => i.kind === 'word' && i.status !== 'pending' && i.ar && i.ar.includes(l.ch))
+    .sort((a, b) => a.ar.length - b.ar.length)[0];
+  return w ? `<p style="margin-bottom:0">Exemple : <span class="ar" style="font-size:24px">${esc(w.ar)}</span> — <b>${esc(w.arabizi)}</b>, ${esc(w.fr)}</p>` : '';
+}
+
+/* étiquette courte de la grille : les emphatiques en majuscules (S, D, T, DH), convention arabizi */
+const shortSound = l => /emphatique/.test(l.son) ? l.son.split(' ')[0].toUpperCase() : l.son.split(' ')[0];
+let alphaSel = null;
+function renderAlphaGrid(){
+  $('agrid').innerHTML = GROUPS.map(([fams, titre]) => `
+    <div class="afam">${esc(titre)}</div>
+    <div class="lgrid">${LETTERS.filter(l => fams.includes(l.fam)).map(l =>
+      `<button data-ch="${l.ch}" class="${lget(l).score >= 3 ? 'ok' : ''} ${alphaSel === l ? 'sel' : ''}">${l.ch}<small>${esc(shortSound(l))}</small></button>`).join('')}</div>`).join('');
+  $('agrid').querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+    alphaSel = LETTERS.find(l => l.ch === b.dataset.ch);
+    renderAlphaDetail(); renderAlphaGrid();
+  }));
+}
+
+function renderAlphaDetail(){
+  const l = alphaSel, d = $('adetail');
+  if (!l) { d.style.display = 'none'; return; }
+  const e = lget(l);
+  d.style.display = '';
+  d.innerHTML = `
+    <div class="row" style="justify-content:space-between;align-items:flex-start">
+      <div><h3 style="margin:0">${esc(l.nom)} — « ${esc(l.son)} »</h3>
+      <div class="tiny">Arabizi : ${esc(l.arz)} · ${e.seen ? `${e.ok} / ${e.seen} bonnes réponses` : 'pas encore travaillée'}</div></div>
+      <span class="ar" style="font-size:44px;line-height:1.2">${l.ch}</span>
+    </div>
+    <p>${esc(l.aide)}</p>
+    ${formsHTML(l)}
+    ${exampleWord(l)}
+    <div class="row" style="margin-top:12px"><button class="act" id="adrill">M'entraîner sur cette lettre</button></div>`;
+  $('adrill').onclick = () => { axnext(l); scrollTo({ top: 0, behavior: 'smooth' }); };
+  d.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+
+/* ---------------- rappels et pastille ----------------
+   La pastille affiche ce qu'il reste pour l'objectif du jour. L'app la met
+   à jour quand elle tourne ; app fermée, c'est le push du rappel qui la pose.
+   Les rappels passent par la fonction Edge send-reminders (cron horaire). */
+const VAPID_PUBLIC_KEY = 'BFrhngoQwf68H0FOBmXMZIJJ3nr2TrLQ2xZRk2BSwPJOllyUPAawyNUTF6HDBLrP8jCRxjOLmoqNwn8JYy8jEZI';
+let BADGE_ON = ls.get(K.badge, true);
+const canBadge = () => 'setAppBadge' in navigator;
+const canPush  = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const isIOS = () => /iP(hone|ad|od)/.test(navigator.userAgent)
+                 || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+function updateBadge(){
+  if (!canBadge()) return;
+  const rest = Math.max(0, DAILY_GOAL - (DAYS[today()] || 0));
+  const p = BADGE_ON && rest > 0 ? navigator.setAppBadge(rest) : navigator.clearAppBadge();
+  p?.catch?.(() => {});
+}
+
+const b64ToBytes = b64 => {
+  const s = atob((b64 + '='.repeat((4 - b64.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(s, c => c.charCodeAt(0));
+};
+async function pushSub(){
+  if (!canPush()) return null;
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+const remFb = (msg, ok = true) => { $('remfb').innerHTML = msg ? `<div class="fb ${ok ? 'ok' : 'no'}">${msg}</div>` : ''; };
+
+/* Pourquoi les rappels sont indisponibles ici, en clair — ou null s'ils le sont. */
+function pushBlocker(){
+  if (!SESSION) return 'Les rappels nécessitent un compte : ils sont envoyés par le serveur.';
+  if (isIOS() && !standalone()) return 'Sur iPhone, ajoute d\'abord DerjApp à l\'écran d\'accueil (Partager → Sur l\'écran d\'accueil), puis ouvre-la depuis l\'icône.';
+  if (!canPush()) return 'Ce navigateur ne gère pas les notifications push.';
+  if (Notification.permission === 'denied') return 'Les notifications sont bloquées pour DerjApp. Réautorise-les dans les réglages du téléphone.';
+  return null;
+}
+
+async function renderReminders(){
+  const sel = $('remhour');
+  if (!sel.options.length)
+    sel.innerHTML = Array.from({ length: 18 }, (_, i) => i + 6)
+      .map(h => `<option value="${h}"${h === 19 ? ' selected' : ''}>${String(h).padStart(2, '0')} h</option>`).join('');
+  $('badgeon').checked = BADGE_ON;
+  $('badgeon').disabled = !canBadge();
+  const bloque = pushBlocker();
+  const sub = bloque ? null : await pushSub().catch(() => null);
+  $('remon').checked = !!sub;
+  $('remon').disabled = !!bloque;
+  sel.disabled = !sub;
+  remFb(bloque, false);
+  if (sub && SESSION) {
+    const { data } = await sb.from('push_subscriptions').select('hour').eq('endpoint', sub.endpoint).maybeSingle();
+    if (data) sel.value = String(data.hour);
+    else await saveSub(sub);   // abonné côté navigateur mais ligne perdue : on la recrée
+  }
+}
+
+async function saveSub(sub){
+  const j = sub.toJSON();
+  const { error } = await sb.from('push_subscriptions').upsert({
+    user_id: SESSION.user.id, endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth,
+    tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Paris',
+    hour: +$('remhour').value || 19
+  }, { onConflict: 'endpoint' });
+  return error;
+}
+
+$('remon').addEventListener('change', async e => {
+  const on = e.target.checked;
+  e.target.disabled = true;
+  try {
+    if (on) {
+      const bloque = pushBlocker();
+      if (bloque) throw new Error(bloque);
+      if (await Notification.requestPermission() !== 'granted')
+        throw new Error('Permission refusée : sans elle, pas de rappel.');
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription()
+        || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(VAPID_PUBLIC_KEY) });
+      const err = await saveSub(sub);
+      if (err) { await sub.unsubscribe(); throw new Error('Enregistrement impossible : ' + err.message); }
+      remFb(`✓ Rappel chaque jour à ${$('remhour').value} h si l'objectif n'est pas atteint.`);
+      updateBadge();
+    } else {
+      const sub = await pushSub();
+      if (sub) {
+        if (SESSION) await sb.from('push_subscriptions').delete().eq('endpoint', sub.endpoint);
+        await sub.unsubscribe();
+      }
+      remFb('Rappels désactivés sur cet appareil.');
+    }
+  } catch (err) {
+    e.target.checked = !on;
+    remFb(esc(err.message || String(err)), false);
+  }
+  e.target.disabled = !!pushBlocker();
+  $('remhour').disabled = !e.target.checked;
+});
+
+$('remhour').addEventListener('change', async () => {
+  const sub = await pushSub();
+  if (!sub || !SESSION) return;
+  const { error } = await sb.from('push_subscriptions').update({ hour: +$('remhour').value }).eq('endpoint', sub.endpoint);
+  remFb(error ? 'Modification impossible : ' + esc(error.message) : `✓ Rappel déplacé à ${$('remhour').value} h.`, !error);
+});
+
+$('badgeon').addEventListener('change', async e => {
+  BADGE_ON = e.target.checked; ls.set(K.badge, BADGE_ON);
+  // sur iPhone, la pastille n'apparaît qu'une fois les notifications autorisées
+  if (BADGE_ON && isIOS() && 'Notification' in window && Notification.permission === 'default')
+    await Notification.requestPermission().catch(() => {});
+  updateBadge();
+});
+
 /* ---------------- rendu global ---------------- */
 function renderAll(){
   fillCats(vcat,'Toutes les catégories');
@@ -2189,6 +2390,8 @@ function renderAll(){
 
 window.addEventListener('online',  () => { setSync('idle'); push(); });
 window.addEventListener('offline', () => setSync('error'));
+// au retour dans l'app : la pastille peut dater d'hier
+document.addEventListener('visibilitychange', () => { if (!document.hidden) updateBadge(); });
 window.addEventListener('beforeunload', () => { if (SESSION && Object.keys(QUEUE).length) push(); });
 
 ['far','dcfar','dvfar'].forEach(id => withKeypad($(id)));
@@ -2214,7 +2417,7 @@ if ('serviceWorker' in navigator) {
     if (reloading) return; reloading = true; location.reload();
   });
   window.addEventListener('load', async () => {
-    try { swReg = await navigator.serviceWorker.register('/sw.js'); } catch {}
+    try { swReg = await navigator.serviceWorker.register('./sw.js'); } catch {}
     checkUpdate();
   });
   // au retour dans l'app après une mise en veille

@@ -1,0 +1,3 @@
+# Appelée par pg_cron, pas par un utilisateur : protégée par x-cron-secret
+[functions.send-reminders]
+verify_jwt = false

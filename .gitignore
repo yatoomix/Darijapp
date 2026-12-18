@@ -13,3 +13,6 @@ db/node_modules/
 # système
 .DS_Store
 Thumbs.db
+
+# Supabase CLI
+supabase/.temp/

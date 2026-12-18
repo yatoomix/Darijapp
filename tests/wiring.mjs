@@ -73,5 +73,39 @@ const sansTitre = vues.filter(v => v !== 'home' && !T[v]);
 console.log(`${sansTitre.length ? '✗' : '✓'} les ${vues.length} vues ont un titre${sansTitre.length ? ' — sauf ' + sansTitre : ''}`);
 sansTitre.length ? fail++ : pass++;
 
+/* Le site doit pouvoir vivre dans un sous-répertoire (GitHub Pages sert
+   un dépôt de projet sous /nom-du-depot/). Un seul chemin absolu casse
+   tout le chargement. */
+const sw   = fs.readFileSync(new URL('../public/sw.js', import.meta.url), 'utf8');
+const mani = JSON.parse(fs.readFileSync(new URL('../public/manifest.webmanifest', import.meta.url), 'utf8'));
+const absolus = [
+  ...[...html.matchAll(/(?:href|src)="(\/[^"/][^"]*)"/g)].map(m => `index.html → ${m[1]}`),
+  ...[...sw.matchAll(/'(\/[^']+)'/g)].map(m => `sw.js → ${m[1]}`),
+  ...[...js.matchAll(/register\('(\/[^']+)'\)/g)].map(m => `app.js → ${m[1]}`),
+  ...(mani.start_url.startsWith('/') ? [`manifest → start_url ${mani.start_url}`] : []),
+  ...(mani.scope.startsWith('/') ? [`manifest → scope ${mani.scope}`] : []),
+  ...mani.icons.filter(i => i.src.startsWith('/')).map(i => `manifest → ${i.src}`)
+];
+for (const a of absolus) { console.log(`✗ chemin absolu : ${a}`); fail++; }
+if (!absolus.length) { console.log('✓ tous les chemins sont relatifs (déployable en sous-répertoire)'); pass++; }
+
+/* CRITIQUE — aucune dépendance distante au chargement.
+   Un `import` depuis un CDN en tête de module fait échouer tout le script
+   si le CDN est lent, bloqué ou hors ligne : écran noir, et impossible de
+   démarrer sans réseau alors que l'app se veut utilisable hors ligne. */
+const distantes = [
+  ...[...js.matchAll(/^\s*import[^;]*from\s*['"](https?:\/\/[^'"]+)['"]/gm)].map(m => `app.js → ${m[1]}`),
+  ...[...html.matchAll(/<script[^>]+src="(https?:\/\/[^"]+)"/g)].map(m => `index.html → ${m[1]}`),
+  ...[...html.matchAll(/<link[^>]+href="(https?:\/\/[^"]+)"/g)].map(m => `index.html → ${m[1]}`)
+];
+for (const d of distantes) { console.log(`✗ dépendance distante au chargement : ${d}`); fail++; }
+if (!distantes.length) { console.log('✓ aucune dépendance distante : l\'app démarre hors ligne'); pass++; }
+
+/* Tout ce que le service worker met en cache doit exister sur le disque. */
+const shell = [...sw.matchAll(/'\.\/([^']*)'/g)].map(m => m[1]).filter(Boolean);
+const absents = shell.filter(f => !fs.existsSync(new URL('../public/' + f, import.meta.url)));
+for (const f of absents) { console.log(`✗ le service worker met en cache un fichier absent : ${f}`); fail++; }
+if (!absents.length) { console.log(`✓ les ${shell.length} fichiers de la coquille existent`); pass++; }
+
 console.log(`\n${pass} réussis, ${fail} échoués`);
 process.exit(fail ? 1 : 0);

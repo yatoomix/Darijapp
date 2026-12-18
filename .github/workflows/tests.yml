@@ -1,0 +1,19 @@
+# Les tests tournent à chaque push. Pas de déploiement ici : Netlify s'en
+# charge. Une suite en échec apparaît en rouge sur le commit — c'est ce qui
+# aurait signalé l'écran noir avant qu'il ne parte en production.
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: node tests/run-all.mjs
